@@ -1,4 +1,10 @@
-"""轻量文件批量改名工具（仅依赖 Python 标准库 + tkinter）。
+"""轻量文件批量改名工具（仅依赖 Python 标准库 + tkinter），输出为 .pyw，双击无黑框运行。
+
+界面适配：
+- 创建窗口前声明 Per-Monitor DPI 感知，并按系统 DPI 同步 tk scaling 与像素尺寸，
+  2K/4K 高缩放屏幕下文字清晰不发虚；窗口、间距、列宽、行高随 DPI 等比缩放
+- 启动时读取 Windows 个性化设置 AppsUseLightTheme 切换明/暗配色，每 5 秒轻量轮询跟随系统
+- 主题使用 ttk clam + 两套调色板，Treeview、按钮、输入框、下拉列表统一着色
 
 硬盘读写原则：
 - 启动读 1 次 batch_rename.json（脚本同目录），只含规则，不含文件清单/日志/历史
@@ -21,6 +27,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 CONFIG_NAME = "batch_rename.json"
@@ -37,6 +44,25 @@ PREVIEW_LIMIT = 3000
 SORT_LABELS = {"name": "按文件名称", "ctime": "按创建时间"}
 KIND_LABELS = {"number": "数字步进", "alpha": "字母步进", "tail": "原名称末尾 N 位", "fixed": "仅固定文本"}
 MODE_LABELS = {"ext": "按扩展名", "regex": "按正则匹配"}
+
+PALETTES = {
+    "light": {
+        "bg": "#f3f3f3", "field": "#ffffff", "fg": "#1a1a1a", "muted": "#5f5f5f",
+        "border": "#c9c9c9", "btn": "#fbfbfb", "btn_hover": "#e8e8e8",
+        "heading_bg": "#eaeaea", "heading_fg": "#1a1a1a", "disabled_bg": "#ececec",
+        "disabled_fg": "#9c9c9c", "accent": "#0067c0", "accent_hover": "#005a9e",
+        "accent_press": "#004d87", "select_bg": "#cce4f7", "select_fg": "#1a1a1a",
+        "error": "#c42b1c",
+    },
+    "dark": {
+        "bg": "#202020", "field": "#1a1a1a", "fg": "#f0f0f0", "muted": "#a6a6a6",
+        "border": "#3d3d3d", "btn": "#333333", "btn_hover": "#424242",
+        "heading_bg": "#2e2e2e", "heading_fg": "#f0f0f0", "disabled_bg": "#282828",
+        "disabled_fg": "#6e6e6e", "accent": "#0f6cbd", "accent_hover": "#1a7fd4",
+        "accent_press": "#0c5a9e", "select_bg": "#2f5d86", "select_fg": "#ffffff",
+        "error": "#ff7b72",
+    },
+}
 
 
 @dataclass
@@ -72,6 +98,68 @@ class PlanItem:
     display_src: str
     display_dst: str
     status: str  # "ok" | "跳过" | "冲突: xxx" | "非法: xxx"
+
+
+def _enable_dpi_awareness() -> None:
+    """必须在创建任何 Tk 窗口前调用；按新到旧依次回退。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+    except ImportError:
+        return
+    try:
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _system_dpi() -> int:
+    if os.name != "nt":
+        return 96
+    try:
+        import ctypes
+        try:
+            dpi = int(ctypes.windll.user32.GetDpiForSystem())
+            if dpi > 0:
+                return dpi
+        except Exception:
+            pass
+        hdc = ctypes.windll.user32.GetDC(0)
+        if hdc:
+            dpi = int(ctypes.windll.gdi32.GetDeviceCaps(hdc, 88))  # LOGPIXELSX
+            ctypes.windll.user32.ReleaseDC(0, hdc)
+            if dpi > 0:
+                return dpi
+    except Exception:
+        pass
+    return 96
+
+
+def system_theme() -> str:
+    """读取系统应用明暗设置：0=深色，1=浅色；读不到时回退浅色。"""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            ) as key:
+                value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            return "light" if int(value) else "dark"
+        except (OSError, ValueError, TypeError):
+            pass
+    return "light"
 
 
 def rule_from_dict(data: object) -> Rule:
@@ -346,10 +434,19 @@ def execute_plan(root: Path, dir_names: dict[Path, set[str]], plan: list[PlanIte
 
 class App(tk.Tk):
     def __init__(self) -> None:
+        _enable_dpi_awareness()
+        self.dpi = _system_dpi() if os.name == "nt" else 96
+        self.scale = self.dpi / 96.0
         super().__init__()
+        if os.name == "nt":
+            self.tk.call("tk", "scaling", self.dpi / 72.0)
+        self._setup_fonts()
+        self.theme = system_theme()
+        self._theme_job: str | None = None
+
         self.title("文件批量改名工具")
-        self.geometry("980x640")
-        self.minsize(860, 540)
+        self.geometry(f"{self.px(980)}x{self.px(640)}")
+        self.minsize(self.px(860), self.px(540))
 
         self.rule = load_config()
         self.last_saved = serialize_rule(self.rule)
@@ -361,6 +458,7 @@ class App(tk.Tk):
         self._bool_vars: dict[str, tk.BooleanVar] = {}
         self._param_widgets: list[tk.Widget] = []
 
+        self._apply_theme(self.theme)
         self._build_ui()
         self._apply_rule(self.rule)
         self.dir_var.set(str(CONFIG_PATH.parent))
@@ -368,6 +466,140 @@ class App(tk.Tk):
         self.bind("<F5>", lambda _e: self.rescan())
         self.bind("<Control-Return>", lambda _e: self.run_rename())
         self.rescan()
+        self.update_idletasks()
+        self._apply_theme(self.theme)  # 控件就绪后补着色（下拉列表、错误标签、标题栏）
+        self._theme_job = self.after(5000, self._poll_theme)
+
+    # ---------- 高 DPI 与主题 ----------
+
+    def px(self, value: float) -> int:
+        return max(1, int(round(value * self.scale)))
+
+    def _setup_fonts(self) -> None:
+        families = set(tkfont.families(self))
+        family = "Microsoft YaHei UI" if "Microsoft YaHei UI" in families else None
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont", "TkHeadingFont",
+                     "TkIconFont", "TkTooltipFont"):
+            try:
+                f = tkfont.nametofont(name)
+            except tk.TclError:
+                continue
+            if family:
+                f.configure(family=family, size=10)
+        try:
+            tkfont.nametofont("TkHeadingFont").configure(weight="bold")
+        except tk.TclError:
+            pass
+        self._font = tkfont.nametofont("TkDefaultFont")
+
+    def _set_titlebar_dark(self, dark: bool) -> None:
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            value = ctypes.c_int(1 if dark else 0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(value), ctypes.sizeof(value))
+        except Exception:
+            pass
+
+    def _apply_theme(self, theme: str) -> None:
+        self.theme = theme
+        c = PALETTES[theme]
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        self.configure(bg=c["bg"])
+        s.configure(".", background=c["bg"], foreground=c["fg"], bordercolor=c["border"],
+                    lightcolor=c["bg"], darkcolor=c["bg"], troughcolor=c["bg"],
+                    selectbackground=c["select_bg"], selectforeground=c["select_fg"],
+                    fieldbackground=c["field"], font=self._font, focuscolor=c["accent"])
+        s.configure("TFrame", background=c["bg"])
+        s.configure("TLabel", background=c["bg"], foreground=c["fg"])
+        s.configure("Muted.TLabel", background=c["bg"], foreground=c["muted"])
+        s.configure("Error.TLabel", background=c["bg"], foreground=c["error"])
+        s.configure("TLabelframe", background=c["bg"], foreground=c["fg"], bordercolor=c["border"])
+        s.configure("TLabelframe.Label", background=c["bg"], foreground=c["fg"])
+        s.configure("TCheckbutton", background=c["bg"], foreground=c["fg"],
+                    indicatorbackground=c["field"], indicatorforeground=c["fg"])
+        s.map("TCheckbutton", background=[("active", c["bg"])],
+              foreground=[("disabled", c["disabled_fg"])],
+              indicatorbackground=[("selected", c["accent"])])
+        s.configure("TRadiobutton", background=c["bg"], foreground=c["fg"],
+                    indicatorbackground=c["field"], indicatorforeground=c["fg"])
+        s.map("TRadiobutton", background=[("active", c["bg"])],
+              foreground=[("disabled", c["disabled_fg"])],
+              indicatorbackground=[("selected", c["accent"])])
+        s.configure("TEntry", fieldbackground=c["field"], foreground=c["fg"], insertcolor=c["fg"],
+                    bordercolor=c["border"], lightcolor=c["border"], darkcolor=c["border"],
+                    padding=self.px(4))
+        s.map("TEntry", fieldbackground=[("disabled", c["disabled_bg"])],
+              foreground=[("disabled", c["disabled_fg"])],
+              bordercolor=[("focus", c["accent"])])
+        s.configure("TCombobox", fieldbackground=c["field"], background=c["btn"], foreground=c["fg"],
+                    arrowcolor=c["fg"], bordercolor=c["border"], lightcolor=c["border"],
+                    darkcolor=c["border"], padding=self.px(4))
+        s.map("TCombobox",
+              fieldbackground=[("readonly", c["field"]), ("disabled", c["disabled_bg"])],
+              foreground=[("readonly", c["fg"]), ("disabled", c["disabled_fg"])],
+              background=[("active", c["btn_hover"]), ("readonly", c["btn"]), ("disabled", c["disabled_bg"])],
+              arrowcolor=[("disabled", c["disabled_fg"])],
+              selectbackground=[("readonly", c["field"])], selectforeground=[("readonly", c["fg"])])
+        s.configure("TButton", background=c["btn"], foreground=c["fg"], bordercolor=c["border"],
+                    lightcolor=c["btn"], darkcolor=c["btn"], padding=(self.px(10), self.px(4)))
+        s.map("TButton",
+              background=[("disabled", c["disabled_bg"]), ("pressed", c["btn_hover"]), ("active", c["btn_hover"])],
+              foreground=[("disabled", c["disabled_fg"])],
+              bordercolor=[("active", c["border"])])
+        s.configure("Accent.TButton", background=c["accent"], foreground="#ffffff",
+                    bordercolor=c["accent"], lightcolor=c["accent"], darkcolor=c["accent"])
+        s.map("Accent.TButton",
+              background=[("disabled", c["disabled_bg"]), ("pressed", c["accent_press"]), ("active", c["accent_hover"])],
+              foreground=[("disabled", c["disabled_fg"]), ("!disabled", "#ffffff")],
+              bordercolor=[("disabled", c["disabled_bg"]), ("!disabled", c["accent"])])
+        s.configure("Treeview", background=c["field"], fieldbackground=c["field"], foreground=c["fg"],
+                    bordercolor=c["border"], rowheight=int(self._font.metrics("linespace") * 1.55),
+                    font=self._font)
+        s.map("Treeview", background=[("selected", c["select_bg"])], foreground=[("selected", c["select_fg"])])
+        s.configure("Treeview.Heading", background=c["heading_bg"], foreground=c["heading_fg"],
+                    bordercolor=c["border"], relief="flat", padding=(self.px(6), self.px(4)))
+        s.map("Treeview.Heading", background=[("active", c["btn_hover"])])
+        s.configure("Vertical.TScrollbar", background=c["btn"], troughcolor=c["bg"], bordercolor=c["bg"],
+                    lightcolor=c["btn"], darkcolor=c["btn"], arrowcolor=c["fg"])
+        s.map("Vertical.TScrollbar", background=[("active", c["btn_hover"])])
+
+        # Combobox 下拉列表是原生 tk listbox，只能用 option 数据库着色
+        self.option_add("*TCombobox*Listbox.background", c["field"])
+        self.option_add("*TCombobox*Listbox.foreground", c["fg"])
+        self.option_add("*TCombobox*Listbox.selectBackground", c["accent"])
+        self.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+        for cb in (getattr(self, "sort_cb", None), getattr(self, "kind_cb", None)):
+            if cb is None:
+                continue
+            try:
+                pop = self.tk.eval(f"ttk::combobox::PopdownWindow {cb}")
+                self.tk.eval(
+                    f"{pop}.f.l configure -background {{{c['field']}}} -foreground {{{c['fg']}}} "
+                    f"-selectbackground {{{c['accent']}}} -selectforeground {{#ffffff}}")
+            except tk.TclError:
+                pass
+        if hasattr(self, "tree"):
+            self.tree.tag_configure("err", foreground=c["error"])
+        if hasattr(self, "status"):
+            self._set_titlebar_dark(theme == "dark")
+
+    def _poll_theme(self) -> None:
+        self._theme_job = None
+        try:
+            if not self.winfo_exists():
+                return
+            current = system_theme()
+            if current != self.theme:
+                self._apply_theme(current)
+        except tk.TclError:
+            return
+        self._theme_job = self.after(5000, self._poll_theme)
+
+    # ---------- 变量与界面 ----------
 
     def _var(self, key: str) -> tk.StringVar:
         if key not in self._vars:
@@ -382,82 +614,83 @@ class App(tk.Tk):
         return self._bool_vars[key]
 
     def _build_ui(self) -> None:
-        root = ttk.Frame(self, padding=10)
+        px = self.px
+        root = ttk.Frame(self, padding=px(10))
         root.pack(fill="both", expand=True)
         root.columnconfigure(1, weight=1)
         root.rowconfigure(1, weight=1)
 
         # 顶部：目录与递归开关
         top = ttk.Frame(root)
-        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        top.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, px(8)))
         top.columnconfigure(1, weight=1)
-        ttk.Label(top, text="目标文件夹").grid(row=0, column=0, padx=(0, 6))
+        ttk.Label(top, text="目标文件夹").grid(row=0, column=0, padx=(0, px(6)))
         self.dir_var = tk.StringVar()
-        ttk.Entry(top, textvariable=self.dir_var).grid(row=0, column=1, sticky="ew", padx=(0, 6))
-        ttk.Button(top, text="浏览...", command=self.pick_dir).grid(row=0, column=2, padx=(0, 10))
+        ttk.Entry(top, textvariable=self.dir_var).grid(row=0, column=1, sticky="ew", padx=(0, px(6)))
+        ttk.Button(top, text="浏览...", command=self.pick_dir).grid(row=0, column=2, padx=(0, px(10)))
         self.recursive_cb = ttk.Checkbutton(top, text="包含子文件夹", variable=self._bvar("recursive"))
-        self.recursive_cb.grid(row=0, column=3, padx=(0, 6))
+        self.recursive_cb.grid(row=0, column=3, padx=(0, px(6)))
         ttk.Button(top, text="重新扫描 (F5)", command=self.rescan).grid(row=0, column=4)
         self._bvar("recursive").trace_add("write", lambda *_a: self.rescan())
 
         # 左侧：筛选与规则
-        left = ttk.Frame(root, padding=(0, 0, 10, 0))
+        left = ttk.Frame(root, padding=(0, 0, px(10), 0))
         left.grid(row=1, column=0, sticky="nsew")
         left.columnconfigure(0, weight=1)
 
-        filt = ttk.LabelFrame(left, text="1. 筛选文件", padding=8)
-        filt.pack(fill="x", pady=(0, 8))
+        filt = ttk.LabelFrame(left, text="1. 筛选文件", padding=px(8))
+        filt.pack(fill="x", pady=(0, px(8)))
         filt.columnconfigure(1, weight=1)
         for col, (key, label) in enumerate(MODE_LABELS.items()):
             ttk.Radiobutton(filt, text=label, value=key, variable=self._var("mode")).grid(
-                row=0, column=col, sticky="w", padx=(0, 12))
-        ttk.Label(filt, text="扩展名（逗号分隔）").grid(row=1, column=0, sticky="w", pady=(6, 0))
+                row=0, column=col, sticky="w", padx=(0, px(12)))
+        ttk.Label(filt, text="扩展名（逗号分隔）").grid(row=1, column=0, sticky="w", pady=(px(6), 0))
         self.ext_entry = ttk.Entry(filt, textvariable=self._var("ext"))
-        self.ext_entry.grid(row=1, column=1, columnspan=2, sticky="ew", pady=(6, 0))
-        ttk.Label(filt, text="正则（匹配文件名主干）").grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.ext_entry.grid(row=1, column=1, columnspan=2, sticky="ew", pady=(px(6), 0))
+        ttk.Label(filt, text="正则（匹配文件名主干）").grid(row=2, column=0, columnspan=3, sticky="w", pady=(px(8), 0))
         self.pattern_entry = ttk.Entry(filt, textvariable=self._var("pattern"))
-        self.pattern_entry.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(2, 0))
+        self.pattern_entry.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(px(2), 0))
         ttk.Button(filt, text="恢复默认正则", command=lambda: self._var("pattern").set(DEFAULT_PATTERN)).grid(
-            row=4, column=2, sticky="e", pady=(4, 0))
-        self.regex_hint = ttk.Label(filt, text="")
-        self.regex_hint.grid(row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
+            row=4, column=2, sticky="e", pady=(px(4), 0))
+        self.regex_hint = ttk.Label(filt, text="", style="Error.TLabel")
+        self.regex_hint.grid(row=5, column=0, columnspan=3, sticky="w", pady=(px(2), 0))
         self._var("mode").trace_add("write", lambda *_a: self._sync_mode_ui())
         self._sync_mode_ui()
 
-        order = ttk.LabelFrame(left, text="2. 排序与命名规则", padding=8)
+        order = ttk.LabelFrame(left, text="2. 排序与命名规则", padding=px(8))
         order.pack(fill="x")
         order.columnconfigure(1, weight=1)
-        ttk.Label(order, text="排序顺序").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        ttk.Label(order, text="排序顺序").grid(row=0, column=0, sticky="w", pady=(0, px(6)))
         self.sort_cb = ttk.Combobox(order, values=list(SORT_LABELS.values()), state="readonly", width=22)
-        self.sort_cb.grid(row=0, column=1, sticky="ew", pady=(0, 6))
+        self.sort_cb.grid(row=0, column=1, sticky="ew", pady=(0, px(6)))
         self.sort_cb.bind("<<ComboboxSelected>>", lambda _e: self.schedule_preview())
 
-        ttk.Label(order, text="命名方式").grid(row=1, column=0, sticky="w", pady=(0, 6))
+        ttk.Label(order, text="命名方式").grid(row=1, column=0, sticky="w", pady=(0, px(6)))
         self.kind_cb = ttk.Combobox(order, values=list(KIND_LABELS.values()), state="readonly", width=22)
-        self.kind_cb.grid(row=1, column=1, sticky="ew", pady=(0, 6))
+        self.kind_cb.grid(row=1, column=1, sticky="ew", pady=(0, px(6)))
         self.kind_cb.bind("<<ComboboxSelected>>", lambda _e: self._rebuild_params())
 
-        ttk.Label(order, text="前缀模板").grid(row=2, column=0, sticky="w", pady=(0, 4))
-        ttk.Entry(order, textvariable=self._var("prefix")).grid(row=2, column=1, sticky="ew", pady=(0, 4))
-        ttk.Label(order, text="后缀文本").grid(row=3, column=0, sticky="w", pady=(0, 6))
-        ttk.Entry(order, textvariable=self._var("suffix")).grid(row=3, column=1, sticky="ew", pady=(0, 6))
+        ttk.Label(order, text="前缀模板").grid(row=2, column=0, sticky="w", pady=(0, px(4)))
+        ttk.Entry(order, textvariable=self._var("prefix")).grid(row=2, column=1, sticky="ew", pady=(0, px(4)))
+        ttk.Label(order, text="后缀文本").grid(row=3, column=0, sticky="w", pady=(0, px(6)))
+        ttk.Entry(order, textvariable=self._var("suffix")).grid(row=3, column=1, sticky="ew", pady=(0, px(6)))
 
         self.param_frame = ttk.Frame(order)
         self.param_frame.grid(row=4, column=0, columnspan=2, sticky="ew")
         self.param_frame.columnconfigure(1, weight=1)
         self.param_frame.columnconfigure(3, weight=1)
         ttk.Label(order, text="{name}=原主干，{1}=正则第 1 组；保留原扩展名",
-                  foreground="gray").grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+                  style="Muted.TLabel").grid(row=5, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
         self._rebuild_params()
 
         # 右侧：预览
-        right = ttk.LabelFrame(root, text="3. 改名预览", padding=8)
+        right = ttk.LabelFrame(root, text="3. 改名预览", padding=px(8))
         right.grid(row=1, column=1, sticky="nsew")
         right.columnconfigure(0, weight=1)
         right.rowconfigure(0, weight=1)
         self.tree = ttk.Treeview(right, columns=("no", "src", "dst", "status"), show="headings", height=20)
-        for col, text, width in (("no", "#", 42), ("src", "原文件名", 250),
-                                 ("dst", "新文件名", 250), ("status", "状态", 130)):
+        for col, text, width in (("no", "#", px(42)), ("src", "原文件名", px(250)),
+                                 ("dst", "新文件名", px(250)), ("status", "状态", px(130))):
             self.tree.heading(col, text=text)
             self.tree.column(col, width=width, anchor="w")
         sb = ttk.Scrollbar(right, orient="vertical", command=self.tree.yview)
@@ -465,19 +698,19 @@ class App(tk.Tk):
         self.tree.grid(row=0, column=0, sticky="nsew")
         sb.grid(row=0, column=1, sticky="ns")
         self.summary = ttk.Label(right, text="")
-        self.summary.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.summary.grid(row=1, column=0, sticky="w", pady=(px(6), 0))
 
         # 底部：操作与状态栏
         bottom = ttk.Frame(root)
-        bottom.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Button(bottom, text="刷新预览", command=self.refresh_preview).pack(side="left", padx=(0, 6))
-        self.run_btn = ttk.Button(bottom, text="执行改名", command=self.run_rename)
-        self.run_btn.pack(side="left", padx=(0, 6))
-        ttk.Button(bottom, text="保存规则...", command=self.save_rule).pack(side="left", padx=(0, 6))
-        ttk.Button(bottom, text="导入规则...", command=self.import_rule).pack(side="left", padx=(0, 6))
+        bottom.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(px(8), 0))
+        ttk.Button(bottom, text="刷新预览", command=self.refresh_preview).pack(side="left", padx=(0, px(6)))
+        self.run_btn = ttk.Button(bottom, text="执行改名", style="Accent.TButton", command=self.run_rename)
+        self.run_btn.pack(side="left", padx=(0, px(6)))
+        ttk.Button(bottom, text="保存规则...", command=self.save_rule).pack(side="left", padx=(0, px(6)))
+        ttk.Button(bottom, text="导入规则...", command=self.import_rule).pack(side="left", padx=(0, px(6)))
         ttk.Button(bottom, text="恢复默认规则", command=self.reset_rules).pack(side="left")
         self.status = ttk.Label(root, text="就绪")
-        self.status.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.status.grid(row=3, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
 
     def _sync_mode_ui(self) -> None:
         is_regex = self._var("mode").get() == "regex"
@@ -499,8 +732,8 @@ class App(tk.Tk):
         for row, (key, label, width) in enumerate(specs):
             lbl = ttk.Label(self.param_frame, text=label)
             ent = ttk.Entry(self.param_frame, textvariable=self._var(key), width=int(width))
-            lbl.grid(row=row, column=0, sticky="w", pady=2)
-            ent.grid(row=row, column=1, sticky="w", pady=2, padx=(6, 0))
+            lbl.grid(row=row, column=0, sticky="w", pady=self.px(2))
+            ent.grid(row=row, column=1, sticky="w", pady=self.px(2), padx=(self.px(6), 0))
             self._param_widgets.extend((lbl, ent))
         self.schedule_preview()
 
@@ -578,7 +811,8 @@ class App(tk.Tk):
             else:
                 conflicts += 1
             if i <= PREVIEW_LIMIT:
-                self.tree.insert("", "end", values=(i, p.display_src, p.display_dst, p.status))
+                tags = ("err",) if p.status not in ("ok", "跳过") else ()
+                self.tree.insert("", "end", values=(i, p.display_src, p.display_dst, p.status), tags=tags)
         self.summary.config(text=f"匹配 {len(self.plan)} 项：待改名 {ok}，跳过 {skipped}，冲突/非法 {conflicts}"
                                  + (f"（仅显示前 {PREVIEW_LIMIT} 项）" if len(self.plan) > PREVIEW_LIMIT else ""))
         self.run_btn.state(["!disabled" if ok and not conflicts else "disabled"])
@@ -642,6 +876,12 @@ class App(tk.Tk):
         self.status.config(text="已恢复默认规则")
 
     def _on_close(self) -> None:
+        if self._theme_job is not None:
+            try:
+                self.after_cancel(self._theme_job)
+            except tk.TclError:
+                pass
+            self._theme_job = None
         rule = self.collect_rule()
         if serialize_rule(rule) != self.last_saved:
             try:
